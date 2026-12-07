@@ -52,7 +52,9 @@ L2CPU::L2CPU(int idx, int card_idx)
     std::stringstream chardev_string;
     chardev_string<<"/dev/tenstorrent/"<<card_idx;
     fd = open(chardev_string.str().c_str(), O_RDWR | O_CLOEXEC);
-    set_frequency();
+    if (!firmware_owns_l2cpu_clock(fd)) {
+        set_frequency();
+    }
     starting_address = l2cpu_starting_address_mapping.at(idx);
     coordinates = l2cpu_tile_mapping.at(idx);
     memory_size = l2cpu_memory_size_mapping.at(idx);
@@ -121,6 +123,38 @@ uint8_t* L2CPU::get_memory_ptr(){
         return nullptr;  // 4G windows were never mapped
     }
     return memory+(starting_address-0x4000'0000'0000ULL);
+}
+
+/*
+The ARC firmware publishes a telemetry table in its CSM, pointed to by scratch RAM 13:
+{version, entry_count, {u16 tag, u16 offset}[entry_count], data[]}. TAG_FW_ACTIVE_CONFIG_0
+bit 3 (l2cpu_clk_fw_owned) means the firmware manages the L2CPU clock itself.
+*/
+static uint32_t arc_read32(int fd, uint64_t addr)
+{
+    TlbWindow2M window(fd, 8, 0, addr);
+    return window.read32(0);
+}
+
+bool firmware_owns_l2cpu_clock(int fd)
+{
+    const uint64_t TELEMETRY_TABLE_REG_ADDR = 0x80030434;
+    const uint32_t TAG_FW_ACTIVE_CONFIG_0 = 79;
+    const uint32_t FW_FLAG_L2CPU_CLK_FW_OWNED = 1u << 3;
+
+    uint64_t table = arc_read32(fd, TELEMETRY_TABLE_REG_ADDR);
+    if (table < 0x10000000 || table > 0x1007FFFF) {
+        return false; // no telemetry table: older firmware, the host sets the clock
+    }
+    uint32_t entry_count = arc_read32(fd, table + 4);
+    uint64_t data = table + 8 + 4ULL * entry_count;
+    for (uint32_t i = 0; i < entry_count; i++) {
+        uint32_t entry = arc_read32(fd, table + 8 + 4ULL * i);
+        if ((entry & 0xffff) == TAG_FW_ACTIVE_CONFIG_0) {
+            return arc_read32(fd, data + 4ULL * (entry >> 16)) & FW_FLAG_L2CPU_CLK_FW_OWNED;
+        }
+    }
+    return false;
 }
 
 void L2CPU::set_frequency(){
