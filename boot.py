@@ -22,6 +22,14 @@ import time
 import libfdt
 import struct
 
+# Firmware telemetry table pointer (tt-system-firmware status_reg.h: RESET_UNIT_SCRATCH_RAM 13).
+# The table is {version, entry_count, {u16 tag, u16 offset}[entry_count], data[]}.
+TELEMETRY_TABLE_REG_ADDR = 0x80030434
+# TAG_FW_ACTIVE_CONFIG_0, bit 3 (l2cpu_clk_fw_owned): firmware manages the L2CPU clock
+# (PLL4), so the host must not write it.
+TAG_FW_ACTIVE_CONFIG_0 = 79
+FW_FLAG_L2CPU_CLK_FW_OWNED = 1 << 3
+
 l2cpu_tile_mapping = {
     0: (8, 3),
     1: (8, 9),
@@ -73,16 +81,40 @@ def parse_args():
     return args
 
 
-def reset_x280(chip, l2cpu_indices):
+def read_telemetry_tag(chip, tag):
+    """Return the raw value of a firmware telemetry tag, or None if the firmware
+    does not publish that tag."""
+    table = chip.axi_read32(TELEMETRY_TABLE_REG_ADDR)
+    if not 0x10000000 <= table <= 0x1007FFFF:  # telemetry table lives in ARC CSM
+        return None
+    entry_count = chip.axi_read32(table + 4)
+    data = table + 8 + 4 * entry_count
+    for i in range(entry_count):
+        entry = chip.axi_read32(table + 8 + 4 * i)  # u16 tag, u16 offset
+        if entry & 0xFFFF == tag:
+            return chip.axi_read32(data + 4 * (entry >> 16))
+    return None
+
+def firmware_owns_l2cpu_clock(chip):
+    """True if the firmware manages the L2CPU clock. Firmware without this feature
+    leaves PLL4 to the host."""
+    active = read_telemetry_tag(chip, TAG_FW_ACTIVE_CONFIG_0)
+    return active is not None and bool(active & FW_FLAG_L2CPU_CLK_FW_OWNED)
+
+def reset_x280(chip, l2cpu_indices, fw_owns_l2cpu_clock):
     reset_unit_base = 0x80030000
 
-    clock.set_l2cpu_pll(chip, 200)
+    # Firmware that owns the L2CPU clock holds it at a release-safe speed and sets the
+    # running speed itself. Otherwise release the cores at 200 MHz and then raise it.
+    if not fw_owns_l2cpu_clock:
+        clock.set_l2cpu_pll(chip, 200)
     l2cpu_reset_val = chip.axi_read32(reset_unit_base + 0x14) # L2CPU_RESET
     for l2cpu_index in l2cpu_indices:
         l2cpu_reset_val |= 1 << (l2cpu_index + 4)
     chip.axi_write32(reset_unit_base + 0x14, l2cpu_reset_val) # L2CPU_RESET
     chip.axi_read32(reset_unit_base + 0x14) # L2CPU_RESET
-    clock.set_l2cpu_pll(chip, 1750)
+    if not fw_owns_l2cpu_clock:
+        clock.set_l2cpu_pll(chip, 1750)
 
 def read_bin_file(file_path):
     with open(file_path, 'rb') as file:
@@ -108,6 +140,9 @@ def main():
 
     time.sleep(5) # Sleep 5s, telemetry sometimes not available immediately after reset
     telemetry = chip.get_telemetry()
+    fw_owns_l2cpu_clock = firmware_owns_l2cpu_clock(chip)
+    if fw_owns_l2cpu_clock:
+        print("Firmware manages the L2CPU clock; not setting it from the host")
     enabled_l2cpu = telemetry.enabled_l2cpu
     enabled_gddr = telemetry.enabled_gddr
     for l2cpu in l2cpus_to_boot:
@@ -240,7 +275,7 @@ def main():
         # input("Waiting")
 
     if args.boot:
-        reset_x280(chip, l2cpus_to_boot)
+        reset_x280(chip, l2cpus_to_boot, fw_owns_l2cpu_clock)
     else:
         print("Not booting (you didn't pass --boot)")
 

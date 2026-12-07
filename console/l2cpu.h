@@ -11,6 +11,9 @@
 #include "ioctl.h"
 #include "tlb.h"
 
+// True if the card firmware manages the L2CPU clock (PLL4), so the host must not write it.
+bool firmware_owns_l2cpu_clock(int fd);
+
 class L2CPU
 {
     int fd;
